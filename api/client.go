@@ -27,8 +27,16 @@ const (
 	APIURLEnv = "P3_API_URL"
 	// DefaultChunkSize is the default number of records to fetch per request.
 	DefaultChunkSize = 25000
-	// DefaultMaxRetries is the default number of retry attempts for failed requests.
-	DefaultMaxRetries = 3
+	// DefaultMaxRetries is the default number of retry attempts for failed
+	// requests. The backoff is exponential (1s, 2s, 4s, ...), so five attempts
+	// spend at most ~31s riding out a transient before giving up. It was three
+	// when a failed query simply lost the whole run; now that a bulk dump can
+	// resume, the cheaper thing is to not fail in the first place.
+	DefaultMaxRetries = 5
+
+	// DefaultTimeout bounds a single request, including reading its body. One
+	// 25,000-row page measured ~5s against production.
+	DefaultTimeout = 30 * time.Second
 )
 
 // DefaultUserAgent is the library's own name and build version, e.g.
@@ -139,6 +147,17 @@ func WithUserAgent(ua string) ClientOption {
 	}
 }
 
+// WithTimeout sets the per-request timeout, which bounds the whole exchange
+// including reading the response body. A long bulk dump over a slow link is
+// the case that needs it; a value of zero leaves the default in place.
+func WithTimeout(d time.Duration) ClientOption {
+	return func(c *Client) {
+		if d > 0 {
+			c.HTTPClient.Timeout = d
+		}
+	}
+}
+
 // defaultBaseURL is the base URL a client starts with: $P3_API_URL when set
 // (trailing slash trimmed, as WithBaseURL does), else DefaultBaseURL. It is
 // read per NewClient call rather than cached at init so a test, or a program
@@ -154,7 +173,7 @@ func defaultBaseURL() string {
 func NewClient(opts ...ClientOption) *Client {
 	c := &Client{
 		BaseURL:    defaultBaseURL(),
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Timeout: DefaultTimeout},
 		ChunkSize:  DefaultChunkSize,
 		MaxRetries: DefaultMaxRetries,
 		UserAgent:  version.UserAgent(),
