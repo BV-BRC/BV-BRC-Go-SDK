@@ -37,8 +37,9 @@ import (
 )
 
 var (
-	dataOpts cli.DataOptions
-	ioOpts   cli.IOOptions
+	dataOpts   cli.DataOptions
+	ioOpts     cli.IOOptions
+	resumeOpts cli.ResumeOptions
 )
 
 var rootCmd = &cobra.Command{
@@ -65,7 +66,18 @@ Examples:
   p3-all-drugs --count
 
   # Feed drug IDs to p3-get-drug-genomes for resistance data
-  p3-all-drugs | p3-get-drug-genomes --attr genome_id --attr genome_name --resistant`,
+  p3-all-drugs | p3-get-drug-genomes --attr genome_id --attr genome_name --resistant
+
+Resumable dumps:
+
+  --resume checkpoints progress to <output>.state, so an interrupted dump
+  continues where it stopped rather than starting over. It requires -o FILE,
+  because a pipe cannot be rolled back to a checkpoint. Re-running a completed
+  dump does nothing, and --limit counts rows in total rather than per attempt.
+
+  A resumed dump is not a point-in-time snapshot: the cursor guarantees you
+  never re-see a row you have passed, but records indexed between the
+  interruption and the resume appear if they sort after the position reached.`,
 	RunE:         run,
 	SilenceUsage: true, // Don't print usage on runtime errors
 }
@@ -73,6 +85,7 @@ Examples:
 func init() {
 	cli.AddDataFlags(rootCmd, &dataOpts)
 	cli.AddIOFlags(rootCmd, &ioOpts)
+	cli.AddResumeFlags(rootCmd, &resumeOpts)
 }
 
 func run(cmd *cobra.Command, args []string) error {
@@ -94,6 +107,9 @@ func run(cmd *cobra.Command, args []string) error {
 	}
 	if dataOpts.MaxRetries > 0 {
 		clientOpts = append(clientOpts, api.WithMaxRetries(dataOpts.MaxRetries))
+	}
+	if dataOpts.Timeout > 0 {
+		clientOpts = append(clientOpts, api.WithTimeout(dataOpts.Timeout))
 	}
 	if dataOpts.Verbose {
 		clientOpts = append(clientOpts, api.WithVerbose(true))
@@ -139,49 +155,60 @@ func run(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Open output
-	outFile, err := cli.OpenOutput(ioOpts.Output)
-	if err != nil {
-		return fmt.Errorf("opening output: %w", err)
-	}
-	defer outFile.Close()
-
-	writer := cli.NewTabWriter(outFile)
-	defer writer.Flush()
-
 	// Output columns: ID column first, then any --attr columns.
 	fields := dataOpts.SelectIDCentricFields(idColumn)
 
-	// Write header
-	if err := writer.WriteHeaders(fields); err != nil {
-		return fmt.Errorf("writing headers: %w", err)
+	// Open the output. With --resume this picks up from the sidecar checkpoint,
+	// rolling back any page that was written but never committed.
+	dump, err := cli.OpenDump(ioOpts.Output, resumeOpts,
+		cli.DumpSignature(client.BaseURL, "drug", query, fields))
+	if err != nil {
+		return err
+	}
+	defer dump.Close()
+
+	// Resume where the last run stopped, charging rows already written against
+	// --limit. Both are no-ops on a fresh run.
+	dump.ApplyTo(query)
+	if dump.Complete() {
+		return nil
+	}
+
+	// The header row is already in the file when resuming.
+	if !dump.Resumed() {
+		if err := dump.Writer().WriteHeaders(fields); err != nil {
+			return fmt.Errorf("writing headers: %w", err)
+		}
 	}
 
 	// Get delimiter for multi-valued fields
 	delim := ioOpts.GetDelimiter()
 
-	// Page by cursor, writing each record as it arrives.
-	queryFunc := func() error {
-		return client.QueryCallback(ctx, "drug", query, func(records []map[string]any, info *api.ChunkInfo) bool {
-			for _, record := range records {
-				row := cli.FormatRecord(record, fields, delim)
-				if err := writer.WriteRow(row...); err != nil {
-					fmt.Fprintf(os.Stderr, "Error writing row: %v\n", err)
-					return false
-				}
+	// Page by cursor, writing each record as it arrives and checkpointing once
+	// the page is on disk. A callback cannot return an error, so stash it.
+	var pageErr error
+	err = client.QueryCallback(ctx, "drug", query, func(records []map[string]any, info *api.ChunkInfo) bool {
+		for _, record := range records {
+			row := cli.FormatRecord(record, fields, delim)
+			if err := dump.Writer().WriteRow(row...); err != nil {
+				pageErr = fmt.Errorf("writing row: %w", err)
+				return false
 			}
-			return true // continue fetching
-		})
-	}
-
-	// Execute query
-	err = queryFunc()
-
+		}
+		if err := dump.CommitPage(info, len(records)); err != nil {
+			pageErr = err
+			return false
+		}
+		return true // continue fetching
+	})
 	if err != nil {
 		return fmt.Errorf("querying drugs: %w", err)
 	}
+	if pageErr != nil {
+		return pageErr
+	}
 
-	return nil
+	return dump.Finish()
 }
 
 func main() {
