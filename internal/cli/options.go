@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/BV-BRC/BV-BRC-Go-SDK/v2/api"
 	"github.com/spf13/cobra"
@@ -137,6 +138,9 @@ type DataOptions struct {
 
 	// Sort specifies field(s) to sort by (prefix with - for descending)
 	Sort []string
+
+	// Timeout bounds a single HTTP request (0 = use the client default)
+	Timeout time.Duration
 }
 
 // AddDataFlags adds the standard data query flags to a cobra command.
@@ -188,6 +192,8 @@ func AddDataFlags(cmd *cobra.Command, opts *DataOptions) {
 		"override the User-Agent header sent to the data API")
 	flags.StringSliceVar(&opts.Sort, "sort", nil,
 		"field(s) to sort by (prefix with - for descending, e.g. -genome_id)")
+	flags.DurationVar(&opts.Timeout, "timeout", 0,
+		"per-request timeout, e.g. 2m (default 30s)")
 
 	// Add the equal alias
 	flags.StringArrayVar(&opts.Equal, "equal", nil, "")
