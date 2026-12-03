@@ -386,7 +386,18 @@ All `p3-all-*`, `p3-get-*`, and `p3-find-*` commands accept standard data query 
 --max-retries N          retry failed API requests
 --verbose                print retry messages
 --user-agent UA          override HTTP User-Agent
+--api-url URL            override the data API endpoint
 --col N|name             input key column (for p3-get-* commands)
+```
+
+The data API endpoint defaults to `https://www.bv-brc.org/api`. Set
+`P3_API_URL` to point every command — and any program using the `api`
+package — somewhere else; `--api-url` on a single command still wins:
+
+```bash
+export P3_API_URL=https://alpha.bv-brc.org/api
+p3-all-genomes --eq genome_id,83332.12            # → alpha
+p3-all-genomes --api-url https://www.bv-brc.org/api --eq genome_id,83332.12   # → www
 ```
 
 ## Building from Source
