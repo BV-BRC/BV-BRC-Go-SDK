@@ -129,12 +129,12 @@ func TestQuery_Build(t *testing.T) {
 		{
 			name:  "eq filter",
 			query: NewQuery().Eq("name", "value"),
-			want:  "eq(name,value)",
+			want:  "eq(name,%22value%22)",
 		},
 		{
 			name:  "in filter",
 			query: NewQuery().In("status", "a", "b", "c"),
-			want:  "in(status,(a,b,c))",
+			want:  "in(status,(%22a%22,%22b%22,%22c%22))",
 		},
 		{
 			name:  "required field",
@@ -144,7 +144,7 @@ func TestQuery_Build(t *testing.T) {
 		{
 			name:  "keyword",
 			query: NewQuery().WithKeyword("test"),
-			want:  "keyword(test)",
+			want:  "keyword(%22test%22)",
 		},
 		{
 			name:  "sort ascending",
@@ -163,7 +163,7 @@ func TestQuery_Build(t *testing.T) {
 				Eq("genus", "Streptomyces").
 				Required("genome_name").
 				Sort("genome_name", false),
-			want: "select(genome_id,genome_name)&eq(genus,Streptomyces)&eq(genome_name,*)&sort(+genome_name)",
+			want: "select(genome_id,genome_name)&eq(genus,%22Streptomyces%22)&eq(genome_name,*)&sort(+genome_name)",
 		},
 	}
 
@@ -308,7 +308,7 @@ func TestQuery_Build_WithCursor(t *testing.T) {
 				Eq("genome_id", "83332.12").
 				Cursor("*").
 				Limit(100),
-			want: "select(genome_id,genome_name)&eq(genome_id,83332.12)&cursor(%2A)",
+			want: "select(genome_id,genome_name)&eq(genome_id,%2283332.12%22)&cursor(%2A)",
 		},
 		{
 			name: "cursor with sort",
@@ -316,7 +316,7 @@ func TestQuery_Build_WithCursor(t *testing.T) {
 				Eq("genus", "Mycobacterium").
 				Sort("genome_id", false).
 				Cursor("*"),
-			want: "eq(genus,Mycobacterium)&sort(+genome_id)&cursor(%2A)",
+			want: "eq(genus,%22Mycobacterium%22)&sort(+genome_id)&cursor(%2A)",
 		},
 	}
 
@@ -347,5 +347,130 @@ func TestQuery_Clone_WithCursor(t *testing.T) {
 	clone.CursorMark = "different"
 	if original.CursorMark == "different" {
 		t.Error("Modifying clone cursor affected original")
+	}
+}
+
+// Values must reach the API quoted (RQL_VALUES.md rule A1). An unquoted
+// multi-word value is not an error: the API splits it into one term per word
+// and ANDs them, so it silently matches the wrong rows. That is how
+// --eq "superclass,Stress Response, Defense, Virulence" returned an empty
+// result set.
+func TestQuery_Build_QuotesValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{
+			name:  "space is quoted",
+			value: "Stress Response",
+			want:  "eq(subclass,%22Stress%20Response%22)",
+		},
+		{
+			name:  "embedded commas ride inside the quotes",
+			value: "Stress Response, Defense, Virulence",
+			want:  "eq(subclass,%22Stress%20Response%2C%20Defense%2C%20Virulence%22)",
+		},
+		{
+			// Rule A1 quotes single words too. It changes nothing today, but
+			// keeps one code path so a field whose data later grows a space
+			// does not quietly start over-matching.
+			name:  "single token is quoted too",
+			value: "Metabolism",
+			want:  "eq(subclass,%22Metabolism%22)",
+		},
+		{
+			// There is no "looks already quoted, leave it alone" case: a
+			// double quote in the value is data and is encoded as such.
+			// Inspecting the value to decide how to encode it is the guess
+			// that rule A5 warns against. (Such a value does not survive the
+			// round trip today -- defect D3 -- but that is the API's bug, not
+			// a reason for the client to send something else.)
+			name:  "a double quote in the value is encoded, not honoured",
+			value: `"Stress Response"`,
+			want:  "eq(subclass,%22%22Stress%20Response%22%22)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := NewQuery().Eq("subclass", tt.value).Build()
+			if got != tt.want {
+				t.Errorf("Build() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Rule A5: a wildcard pattern is a different kind of value from a literal
+// and is chosen by the caller, never guessed from the contents. Quoting a
+// pattern destroys it -- eq(gene,*) drops from 3381 rows to 0 and
+// eq(feature_type,*RNA) from 98 to 0 -- while treating a literal asterisk as
+// a wildcard silently changes what was asked for, and real data has them
+// ("Proposed precorrin-5* (C1)-methyltransferase" is a product name).
+func TestQuery_Build_PatternsAreNotQuoted(t *testing.T) {
+	tests := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{
+			name: "bare wildcard as a pattern",
+			got:  NewQuery().EqPattern("gene", "*").Build(),
+			want: "eq(gene,%2A)",
+		},
+		{
+			name: "leading wildcard as a pattern",
+			got:  NewQuery().EqPattern("feature_type", "*RNA").Build(),
+			want: "eq(feature_type,%2ARNA)",
+		},
+		{
+			name: "single-char wildcard as a pattern",
+			got:  NewQuery().EqPattern("feature_type", "?RNA").Build(),
+			want: "eq(feature_type,%3FRNA)",
+		},
+		{
+			name: "punctuation in a pattern is still encoded",
+			got:  NewQuery().EqPattern("feature_id", "PATRIC.83332.12.NC_000962.CDS.1*").Build(),
+			want: "eq(feature_id,PATRIC.83332.12.NC_000962.CDS.1%2A)",
+		},
+		{
+			// The same text as a literal: quoted, so the asterisk matches
+			// literally rather than acting as a wildcard.
+			name: "an asterisk in a literal stays a literal",
+			got:  NewQuery().Eq("product", "Proposed precorrin-5* (C1)-methyltransferase").Build(),
+			want: "eq(product,%22Proposed%20precorrin-5%2A%20%28C1%29-methyltransferase%22)",
+		},
+		{
+			name: "ne takes a pattern too",
+			got:  NewQuery().NePattern("feature_type", "*RNA").Build(),
+			want: "ne(feature_type,%2ARNA)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got != tt.want {
+				t.Errorf("Build() = %q, want %q", tt.got, tt.want)
+			}
+		})
+	}
+}
+
+// A list may mix the two kinds (RQL_VALUES.md rule A3 / 6.9).
+func TestQuery_Build_InListMixesLiteralsAndPatterns(t *testing.T) {
+	got := NewQuery().InValues("feature_type", Pat("*RNA"), Lit("CDS")).Build()
+	want := "in(feature_type,(%2ARNA,%22CDS%22))"
+	if got != want {
+		t.Errorf("Build() = %q, want %q", got, want)
+	}
+}
+
+// Rule A3: a list is built from encoded values; the list's own commas and
+// parentheses are RQL syntax and stay bare.
+func TestQuery_Build_InListQuotesEachValue(t *testing.T) {
+	got := NewQuery().In("segment", "M; medium", "S RNA").Build()
+	want := "in(segment,(%22M%3B%20medium%22,%22S%20RNA%22))"
+	if got != want {
+		t.Errorf("Build() = %q, want %q", got, want)
 	}
 }

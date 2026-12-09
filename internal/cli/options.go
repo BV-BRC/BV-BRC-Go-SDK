@@ -5,11 +5,73 @@
 package cli
 
 import (
+	"fmt"
+	"os"
 	"strings"
 
 	"github.com/BV-BRC/BV-BRC-Go-SDK/v2/api"
 	"github.com/spf13/cobra"
 )
+
+// typedValueIsPattern reports whether a value a person typed on the command
+// line should be sent as a wildcard pattern rather than a quoted literal.
+//
+// RQL_VALUES.md forbids this guess in a general value encoder, and rightly:
+// data is full of literal asterisks ("Proposed precorrin-5*
+// (C1)-methyltransferase" is a product name), so treating one as a wildcard
+// would silently change what the caller asked for. It allows the guess for
+// "interactive tools where a person types the pattern, such as the CLI",
+// provided the pattern checks still apply. Two of those checks need no
+// knowledge of the field type: there has to be a wildcard, and a pattern is
+// a single token, so it cannot contain whitespace.
+func typedValueIsPattern(v string) bool {
+	return strings.ContainsAny(v, "*?") && !strings.ContainsAny(v, " \t\n")
+}
+
+// warnStrandedWildcard reports a wildcard that cannot act as one because the
+// value has whitespace. Quoted, the analyzer simply drops it, and the query
+// returns exactly the rows of the same phrase without it -- it looks like a
+// working prefix search and is not, so say so rather than let it pass.
+func warnStrandedWildcard(field, v string) {
+	if strings.ContainsAny(v, "*?") && strings.ContainsAny(v, " \t\n") {
+		fmt.Fprintf(os.Stderr,
+			"warning: %s: a wildcard only works in a value with no spaces; %q is matched as a literal phrase and the wildcard is ignored\n",
+			field, v)
+	}
+}
+
+// addTypedEq applies the above to one user-typed constraint.
+func addTypedEq(q *api.Query, op, field, value string) {
+	pattern := typedValueIsPattern(value)
+	if !pattern {
+		warnStrandedWildcard(field, value)
+	}
+	switch {
+	case op == "ne" && pattern:
+		q.NePattern(field, value)
+	case op == "ne":
+		q.Ne(field, value)
+	case pattern:
+		q.EqPattern(field, value)
+	default:
+		q.Eq(field, value)
+	}
+}
+
+// addTypedIn builds an in() list, letting each value be a literal or a
+// pattern independently: in(feature_type,(%2ARNA,%22CDS%22)).
+func addTypedIn(q *api.Query, field string, values []string) {
+	vals := make([]api.Value, len(values))
+	for i, v := range values {
+		if typedValueIsPattern(v) {
+			vals[i] = api.Pat(v)
+		} else {
+			warnStrandedWildcard(field, v)
+			vals[i] = api.Lit(v)
+		}
+	}
+	q.InValues(field, vals...)
+}
 
 // DataOptions contains the standard data query options.
 type DataOptions struct {
@@ -149,7 +211,7 @@ func (d *DataOptions) BuildQuery(defaultFields []string) (*api.Query, error) {
 		if err != nil {
 			return nil, err
 		}
-		q.Eq(field, value)
+		addTypedEq(q, "eq", field, value)
 	}
 
 	// Add less-than filters
@@ -194,7 +256,7 @@ func (d *DataOptions) BuildQuery(defaultFields []string) (*api.Query, error) {
 		if err != nil {
 			return nil, err
 		}
-		q.Ne(field, value)
+		addTypedEq(q, "ne", field, value)
 	}
 
 	// Add in-filters
@@ -203,7 +265,7 @@ func (d *DataOptions) BuildQuery(defaultFields []string) (*api.Query, error) {
 		if err != nil {
 			return nil, err
 		}
-		q.In(field, values...)
+		addTypedIn(q, field, values)
 	}
 
 	// Add required fields
@@ -249,7 +311,7 @@ func (d *DataOptions) BuildQueryWithFields(selectFields []string) (*api.Query, e
 		if err != nil {
 			return nil, err
 		}
-		q.Eq(field, value)
+		addTypedEq(q, "eq", field, value)
 	}
 
 	// Add less-than filters
@@ -294,7 +356,7 @@ func (d *DataOptions) BuildQueryWithFields(selectFields []string) (*api.Query, e
 		if err != nil {
 			return nil, err
 		}
-		q.Ne(field, value)
+		addTypedEq(q, "ne", field, value)
 	}
 
 	// Add in-filters
@@ -303,7 +365,7 @@ func (d *DataOptions) BuildQueryWithFields(selectFields []string) (*api.Query, e
 		if err != nil {
 			return nil, err
 		}
-		q.In(field, values...)
+		addTypedIn(q, field, values)
 	}
 
 	// Add required fields

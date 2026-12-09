@@ -25,7 +25,29 @@ type Filter struct {
 	Field  string
 	Value  string   // For single-value operators
 	Values []string // For multi-value operators (in)
+
+	// Pattern marks Value as a wildcard pattern (RQL_VALUES.md rule A5)
+	// rather than a literal: sent unquoted, with * as %2A and ? as %3F.
+	// For OpIn see ValuePatterns.
+	Pattern bool
+
+	// ValuePatterns marks individual Values as patterns. Empty means every
+	// value is a literal; otherwise it has the same length as Values. A list
+	// may mix the two: in(feature_type,(%2ARNA,%22CDS%22)).
+	ValuePatterns []bool
 }
+
+// Value is one value of an "in" list: a literal unless Pattern is set.
+type Value struct {
+	S       string
+	Pattern bool
+}
+
+// Lit returns v as a literal value, which is quoted (rule A1).
+func Lit(s string) Value { return Value{S: s} }
+
+// Pat returns v as a wildcard pattern, which is not quoted (rule A5).
+func Pat(s string) Value { return Value{S: s, Pattern: true} }
 
 // SortSpec represents a sort specification.
 type SortSpec struct {
@@ -105,9 +127,36 @@ func (q *Query) Ge(field, value string) *Query {
 	return q
 }
 
-// In adds an any-value filter.
+// EqPattern adds an equality filter whose value is a wildcard pattern
+// (rule A5): it is sent unquoted, so * and ? keep their wildcard meaning.
+// Use it only for a pattern the caller meant as one -- Eq is correct for a
+// value that merely happens to contain an asterisk.
+func (q *Query) EqPattern(field, pattern string) *Query {
+	q.Filters = append(q.Filters, Filter{Op: OpEq, Field: field, Value: pattern, Pattern: true})
+	return q
+}
+
+// NePattern adds a not-equal filter whose value is a wildcard pattern.
+func (q *Query) NePattern(field, pattern string) *Query {
+	q.Filters = append(q.Filters, Filter{Op: OpNe, Field: field, Value: pattern, Pattern: true})
+	return q
+}
+
+// In adds an any-value filter whose values are all literals.
 func (q *Query) In(field string, values ...string) *Query {
 	q.Filters = append(q.Filters, Filter{Op: OpIn, Field: field, Values: values})
+	return q
+}
+
+// InValues adds an any-value filter whose values may mix literals and
+// wildcard patterns: in(feature_type,(%2ARNA,%22CDS%22)).
+func (q *Query) InValues(field string, values ...Value) *Query {
+	strs := make([]string, len(values))
+	pats := make([]bool, len(values))
+	for i, v := range values {
+		strs[i], pats[i] = v.S, v.Pattern
+	}
+	q.Filters = append(q.Filters, Filter{Op: OpIn, Field: field, Values: strs, ValuePatterns: pats})
 	return q
 }
 
@@ -165,12 +214,20 @@ func (q *Query) Build() string {
 		switch f.Op {
 		case OpIn:
 			var encodedValues []string
-			for _, v := range f.Values {
-				encodedValues = append(encodedValues, encodeRQLValue(v))
+			for i, v := range f.Values {
+				if i < len(f.ValuePatterns) && f.ValuePatterns[i] {
+					encodedValues = append(encodedValues, encodeRQLPattern(v))
+				} else {
+					encodedValues = append(encodedValues, encodeRQLValue(v))
+				}
 			}
 			part = fmt.Sprintf("in(%s,(%s))", f.Field, strings.Join(encodedValues, ","))
 		default:
-			part = fmt.Sprintf("%s(%s,%s)", f.Op, f.Field, encodeRQLValue(f.Value))
+			if f.Pattern {
+				part = fmt.Sprintf("%s(%s,%s)", f.Op, f.Field, encodeRQLPattern(f.Value))
+			} else {
+				part = fmt.Sprintf("%s(%s,%s)", f.Op, f.Field, encodeRQLValue(f.Value))
+			}
 		}
 		parts = append(parts, part)
 	}
@@ -220,14 +277,56 @@ func (q *Query) HasFilters() bool {
 	return len(q.Filters) > 0 || len(q.RequiredFields) > 0 || q.Keyword != ""
 }
 
-// encodeRQLValue encodes a value for use in an RQL query.
-// This handles special characters like |, (, ), etc.
-func encodeRQLValue(s string) string {
-	// URL encode the value, but preserve some characters that are safe
+// encodeRQLBytes applies RQL_VALUES.md rule A2: percent-encode every byte
+// outside A-Za-z0-9-_.~. url.QueryEscape does exactly that, including ( ) ' !
+// and *, which is stricter than JavaScript's encodeURIComponent and is what
+// the rule asks for.
+func encodeRQLBytes(s string) string {
 	encoded := url.QueryEscape(s)
-	// QueryEscape encodes spaces as +, but RQL expects %20
-	encoded = strings.ReplaceAll(encoded, "+", "%20")
-	return encoded
+	// QueryEscape encodes spaces as +, but RQL expects %20. A literal + is
+	// already %2B by this point, so only spaces are rewritten.
+	return strings.ReplaceAll(encoded, "+", "%20")
+}
+
+// encodeRQLPattern encodes a wildcard pattern (rule A5). It is the A2
+// encoding with no quotes, so the wildcards survive as %2A and %3F and keep
+// their meaning. Everything else is encoded, so punctuation is safe on a
+// string field.
+func encodeRQLPattern(s string) string {
+	return encodeRQLBytes(s)
+}
+
+// encodeRQLValue encodes a literal value for use in an RQL query (rule A1).
+func encodeRQLValue(s string) string {
+	encoded := encodeRQLBytes(s)
+	// Quote the value (RQL_VALUES.md rule A1). An unquoted multi-word value
+	// is not a syntax error -- it is split into one term per word and ANDed,
+	// so it silently matches the wrong rows: eq(product,hypothetical%20protein)
+	// becomes product:hypothetical AND product:protein. Measured, quoting
+	// "Transcriptional regulator, AcrR family" gives 44 rows where the
+	// unquoted form gives 51.
+	//
+	// Single-word values are quoted too, deliberately. It changes nothing
+	// today -- IDs and numbers return identical counts either way, including
+	// through gt/lt -- but it keeps one code path for every value, so a field
+	// whose data later grows a space does not quietly start over-matching.
+	//
+	// The exception is the wildcard: a quoted value is a literal, so quoting
+	// would turn eq(feature_type,*rna) into a hunt for a type spelled with an
+	// asterisk. Measured, that drops 2 rows to 0, and the "has a value" form
+	// eq(gene,*) drops 3381 to 0.
+	//
+	// url.QueryEscape above already implements rule A2 exactly: it escapes
+	// everything outside A-Za-z0-9-_.~, including ( ) ' ! *, which is
+	// stricter than JavaScript's encodeURIComponent and is what that rule
+	// asks for.
+	// Quoted unconditionally, with no inspection of the contents. A value
+	// that happens to contain an asterisk is a literal asterisk: deciding
+	// "contains * therefore it is a pattern" would silently turn data into a
+	// wildcard, and real data has them -- "Proposed precorrin-5*
+	// (C1)-methyltransferase" is a product name. A caller that means a
+	// pattern says so with EqPattern or api.Pat.
+	return "%22" + encoded + "%22"
 }
 
 // Clone creates a copy of the query.
