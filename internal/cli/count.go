@@ -28,9 +28,12 @@ import (
 // key in normal mode.
 func CountHeaders(inputHeaders []string, defaultKeyHeader, object string) []string {
 	out := make([]string, 0, len(inputHeaders)+2)
-	if len(inputHeaders) > 0 {
+	switch {
+	case len(inputHeaders) > 0:
 		out = append(out, inputHeaders...)
-	} else {
+	case defaultKeyHeader != "":
+		// Commands that name a key column when the input is headerless
+		// synthesize it here too, so --count --nohead still labels the key.
 		out = append(out, defaultKeyHeader)
 	}
 	return append(out, object+".count")
