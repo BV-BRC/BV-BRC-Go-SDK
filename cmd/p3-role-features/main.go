@@ -33,6 +33,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -216,6 +217,10 @@ func rolesOfFunction(function string) []string {
 
 // cleanValue escapes special characters in a role for the BV-BRC query API.
 // Mirrors P3Utils::clean_value in Perl (escapes Solr special chars).
+// maxInlinedGenomes caps how many genome IDs from -G are inlined into the
+// query as an in() clause before falling back to client-side filtering.
+const maxInlinedGenomes = 1000
+
 // multiSpace matches a run of whitespace, for the collapse step in cleanValue.
 var multiSpace = regexp.MustCompile(`\s+`)
 
@@ -322,6 +327,7 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Load genome filter if requested
 	var genomeH map[string]bool
+	var genomeIDs []string
 	if genomesFile != "" {
 		var err error
 		genomeH, err = readGenomeIDs(genomesFile)
@@ -330,6 +336,22 @@ func run(cmd *cobra.Command, args []string) error {
 		}
 		if debug {
 			fmt.Fprintf(os.Stderr, "%d genome IDs found in filter file.\n", len(genomeH))
+		}
+		// Inline the restriction into the query only while the list stays
+		// small. A very large in() list is its own problem -- a few thousand
+		// values make the request body enormous and the Solr clause tree the
+		// dominant cost of the query -- so past the cap we leave the
+		// filtering to the client-side check and accept the extra transfer.
+		if len(genomeH) > 0 && len(genomeH) <= maxInlinedGenomes {
+			genomeIDs = make([]string, 0, len(genomeH))
+			for g := range genomeH {
+				genomeIDs = append(genomeIDs, g)
+			}
+			sort.Strings(genomeIDs)
+		} else if debug && len(genomeH) > maxInlinedGenomes {
+			fmt.Fprintf(os.Stderr,
+				"genome filter has %d entries (> %d); filtering client-side.\n",
+				len(genomeH), maxInlinedGenomes)
 		}
 	}
 
@@ -392,11 +414,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "feature."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "feature")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "feature."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -439,6 +465,15 @@ func run(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("building query: %w", err)
 			}
 			query.Eq("product", role2)
+			// Push the -G restriction into the query when the list is small
+			// enough to send. It used to be applied only client-side, so a
+			// role matching ~500k features dragged all of them back to keep
+			// the handful in the requested genomes. The client-side check
+			// below is kept: it still does the work for a list too large to
+			// inline, and is a no-op when the constraint was pushed.
+			if len(genomeIDs) > 0 {
+				query.In("genome_id", genomeIDs...)
+			}
 
 			// Execute query - collect all results
 			results, err := client.Query(ctx, "feature", query)
@@ -470,18 +505,32 @@ func run(cmd *cobra.Command, args []string) error {
 					rCount++
 					fcheck := roleChecksum(foundR)
 					if fcheck == checksum {
-						// Build output row: input row + feature fields
-						var outRow []string
-						outRow = append(outRow, inputRow...)
-						for _, f := range fields {
-							outRow = append(outRow, cli.FormatValue(result[f], delim))
-						}
-						if err := writer.WriteRow(outRow...); err != nil {
-							return fmt.Errorf("writing row: %w", err)
+						if !dataOpts.Count {
+							// Build output row: input row + feature fields
+							var outRow []string
+							outRow = append(outRow, inputRow...)
+							for _, f := range fields {
+								outRow = append(outRow, cli.FormatValue(result[f], delim))
+							}
+							if err := writer.WriteRow(outRow...); err != nil {
+								return fmt.Errorf("writing row: %w", err)
+							}
 						}
 						count++
 						break // only count this feature once even if role appears multiple times
 					}
+				}
+			}
+
+			// --count: the reported number is the verified row count, so it
+			// cannot come from client.Count. The API can match the product
+			// text but not re-derive each role's checksum, and the checksum
+			// is what decides whether a feature really carries this role --
+			// a product matching the text can still fail it. So the records
+			// have to be fetched and checked, exactly as the data path does.
+			if dataOpts.Count {
+				if err := cli.WriteCountRow(writer, inputRow, count); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
 				}
 			}
 
