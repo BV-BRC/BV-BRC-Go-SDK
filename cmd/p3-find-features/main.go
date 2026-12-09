@@ -218,11 +218,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "feature."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "feature")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "feature."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -261,6 +265,25 @@ func run(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("querying features: %w", err)
 			}
 
+			// --count: type 1 keys match at most one record, so the tally
+			// comes straight off the batch result. One row per input key,
+			// including the keys that matched nothing -- the data path below
+			// iterates results and so emits nothing at all for those.
+			if dataOpts.Count {
+				found := make(map[string]int, len(results))
+				for _, result := range results {
+					if kv, ok := result[keyName].(string); ok {
+						found[kv]++
+					}
+				}
+				for i, key := range keys {
+					if err := cli.WriteCountRow(writer, rows[i], found[key]); err != nil {
+						return fmt.Errorf("writing count row: %w", err)
+					}
+				}
+				continue
+			}
+
 			// Output results; associate each result with its input row via the key field
 			for _, result := range results {
 				keyVal, _ := result[keyName].(string)
@@ -290,6 +313,19 @@ func run(cmd *cobra.Command, args []string) error {
 				// this is handled via Eq which generates a keyword/phrase query on
 				// the field. Other type-2 keys use exact match.
 				query.Eq(keyName, key)
+
+				// --count: a type 2 key can match many records, so ask the
+				// API for the total instead of streaming them back.
+				if dataOpts.Count {
+					n, err := client.Count(ctx, "feature", query)
+					if err != nil {
+						return fmt.Errorf("counting features for %s: %w", key, err)
+					}
+					if err := cli.WriteCountRow(writer, inputRow, n); err != nil {
+						return fmt.Errorf("writing count row: %w", err)
+					}
+					continue
+				}
 
 				// Use streaming to handle large result sets
 				var queryErr error

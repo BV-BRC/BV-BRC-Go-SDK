@@ -228,11 +228,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers: input headers + genome fields
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "genome."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "genome")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "genome."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -269,6 +273,25 @@ func run(cmd *cobra.Command, args []string) error {
 			results, err := client.Query(ctx, "genome", query)
 			if err != nil {
 				return fmt.Errorf("querying genomes: %w", err)
+			}
+
+			// --count: type 1 keys match at most one record, so the tally
+			// comes straight off the batch result. One row per input key,
+			// including the keys that matched nothing -- the data path below
+			// iterates results and so emits nothing at all for those.
+			if dataOpts.Count {
+				found := make(map[string]int, len(results))
+				for _, result := range results {
+					if kv, ok := result[keyName].(string); ok {
+						found[kv]++
+					}
+				}
+				for i, key := range keys {
+					if err := cli.WriteCountRow(writer, rows[i], found[key]); err != nil {
+						return fmt.Errorf("writing count row: %w", err)
+					}
+				}
+				continue
 			}
 
 			// Output each result joined to its input row(s)
@@ -321,6 +344,25 @@ func run(cmd *cobra.Command, args []string) error {
 				query.Eq(keyName, key)
 
 				inputRowList := rowsByKey[key]
+
+				// --count: a key here can match many records, so ask the API
+				// for the total instead of streaming them back. Keys are
+				// deduplicated into keyOrder, but the same key can come from
+				// several input rows and the data path emits output for each
+				// of them, so the count is repeated per input row rather than
+				// once per distinct key.
+				if dataOpts.Count {
+					n, err := client.Count(ctx, "genome", query)
+					if err != nil {
+						return fmt.Errorf("counting genomes for %s: %w", key, err)
+					}
+					for _, inputRow := range inputRowList {
+						if err := cli.WriteCountRow(writer, inputRow, n); err != nil {
+							return fmt.Errorf("writing count row: %w", err)
+						}
+					}
+					continue
+				}
 
 				var queryErr error
 				queryErr = client.QueryCallback(ctx, "genome", query, func(records []map[string]any, info *api.ChunkInfo) bool {

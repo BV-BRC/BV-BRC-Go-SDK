@@ -211,13 +211,17 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "family."+famField, "feature")
 	} else {
-		outputHeaders = append(outputHeaders, "family."+famField)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "feature."+f)
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		} else {
+			outputHeaders = append(outputHeaders, "family."+famField)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "feature."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -240,6 +244,32 @@ func run(cmd *cobra.Command, args []string) error {
 		rowMap := make(map[string][]string)
 		for i, key := range keys {
 			rowMap[key] = rows[i]
+		}
+
+		// --count: a family can have millions of members, so the batched
+		// result cannot be reduced to a per-key tally without streaming all
+		// of them back. Ask the API for each family's total instead, with
+		// the same genome restriction applied. This also produces count-0
+		// rows for families the batch path never emits anything for.
+		if dataOpts.Count {
+			for i, key := range keys {
+				cq, err := dataOpts.BuildQueryWithFields(selectFields)
+				if err != nil {
+					return fmt.Errorf("building query: %w", err)
+				}
+				cq.Eq(famField, key)
+				if len(genomeIDs) > 0 {
+					cq.In("genome_id", genomeIDs...)
+				}
+				n, err := client.Count(ctx, "feature", cq)
+				if err != nil {
+					return fmt.Errorf("counting features for %s: %w", key, err)
+				}
+				if err := cli.WriteCountRow(writer, rows[i], n); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
+				}
+			}
+			continue
 		}
 
 		// Build query filtering by the batch of family IDs
