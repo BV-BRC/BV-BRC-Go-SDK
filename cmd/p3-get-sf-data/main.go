@@ -174,11 +174,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "sf."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "sf")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "sf."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -220,6 +224,22 @@ func run(cmd *cobra.Command, args []string) error {
 
 		// Output results in input order
 		for i, key := range keys {
+			// --count: a key maps to at most one record here, so the count
+			// is 0 or 1 and comes straight from the batch result -- no extra
+			// request. Perl emits no rows at all in this mode (header only),
+			// so there is no parity target to match; a per-key 0/1 row is the
+			// useful answer and is consistent with the single-key commands.
+			if dataOpts.Count {
+				n := 0
+				if _, found := resultMap[key]; found {
+					n = 1
+				}
+				if err := cli.WriteCountRow(writer, rows[i], n); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
+				}
+				continue
+			}
+
 			var outRow []string
 			outRow = append(outRow, rows[i]...)
 

@@ -209,27 +209,22 @@ func run(cmd *cobra.Command, args []string) error {
 		selectFields = append([]string{"genome_id"}, fields...)
 	}
 
-	// Always fetch "property" so we can filter by type; add it if not already present
-	hasProperty := false
-	for _, f := range selectFields {
-		if f == "property" {
-			hasProperty = true
-			break
-		}
-	}
-	if !hasProperty {
-		selectFields = append(selectFields, "property")
-	}
+	// The specialty-gene type is applied as eq(property,...) in the query, so
+	// there is no need to fetch "property" just to re-test it here.
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "genome.genome_id", "sp_gene")
 	} else {
-		outputHeaders = append(outputHeaders, "genome.genome_id")
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "sp_gene."+f)
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		} else {
+			outputHeaders = append(outputHeaders, "genome.genome_id")
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "sp_gene."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -261,17 +256,30 @@ func run(cmd *cobra.Command, args []string) error {
 				return fmt.Errorf("building query: %w", err)
 			}
 			query.Eq("genome_id", key)
+			// Apply the specialty-gene type server-side. This used to be a
+			// client-side test on every returned record, which meant fetching
+			// the genome's whole sp_gene set and discarding most of it: for
+			// 83332.12 the type "amr" keeps 100 of 1793 rows. Pushing it into
+			// the query is also what lets --count be answered by the API.
+			query.Eq("property", propertyValue)
 
 			inputRow := rowMap[key]
 
+			// --count: ask the API for the total rather than retrieving and
+			// counting the matches. One row crosses the wire per input key.
+			if dataOpts.Count {
+				n, err := client.Count(ctx, "sp_gene", query)
+				if err != nil {
+					return fmt.Errorf("counting sp_gene records for %s: %w", key, err)
+				}
+				if err := cli.WriteCountRow(writer, inputRow, n); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
+				}
+				continue
+			}
+
 			queryErr := client.QueryCallback(ctx, "sp_gene", query, func(records []map[string]any, info *api.ChunkInfo) bool {
 				for _, record := range records {
-					// Filter by property value (specialty gene type)
-					prop, _ := record["property"].(string)
-					if prop != propertyValue {
-						continue
-					}
-
 					var outRow []string
 					outRow = append(outRow, inputRow...)
 					for _, f := range fields {

@@ -162,11 +162,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "sfvt."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "sfvt")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "sfvt."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -190,6 +194,30 @@ func run(cmd *cobra.Command, args []string) error {
 		rowMap := make(map[string][]string)
 		for i, key := range keys {
 			rowMap[key] = rows[i]
+		}
+
+		// --count: a key can match many records here, so the batched
+		// result cannot be reduced to a per-key tally without pulling
+		// back every record. Ask the API for each key's total instead --
+		// one small request per key rather than one request that drags
+		// everything over the wire. This also produces the count-0 rows
+		// for keys the batch path drops entirely.
+		if dataOpts.Count {
+			for i, key := range keys {
+				cq, err := dataOpts.BuildQueryWithFields(selectFields)
+				if err != nil {
+					return fmt.Errorf("building query: %w", err)
+				}
+				cq.Eq("sf_id", key)
+				n, err := client.Count(ctx, "sfvt", cq)
+				if err != nil {
+					return fmt.Errorf("counting sfvt records for %s: %w", key, err)
+				}
+				if err := cli.WriteCountRow(writer, rows[i], n); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
+				}
+			}
+			continue
 		}
 
 		// Query sfvt records filtered by sf_id for this batch

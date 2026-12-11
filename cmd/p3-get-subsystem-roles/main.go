@@ -201,10 +201,14 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers: original input headers + "role"
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "role")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		outputHeaders = append(outputHeaders, "role")
 	}
-	outputHeaders = append(outputHeaders, "role")
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
 	}
@@ -253,6 +257,30 @@ func run(cmd *cobra.Command, args []string) error {
 			results, err := client.Query(ctx, "subsystem", query)
 			if err != nil {
 				return fmt.Errorf("querying subsystem %s: %w", key, err)
+			}
+
+			// --count: this command emits one row per role, not one per
+			// record, so the answer is the size of the expanded role_name
+			// arrays and cannot come from client.Count -- that would report
+			// the number of subsystem records (1) instead of the number of
+			// roles. The query returns a single small record either way, so
+			// counting locally costs nothing extra.
+			if dataOpts.Count {
+				n := 0
+				for _, result := range results {
+					switch rv := result["role_name"].(type) {
+					case []interface{}:
+						n += len(rv)
+					case []string:
+						n += len(rv)
+					case string:
+						n++
+					}
+				}
+				if err := cli.WriteCountRow(writer, inputRow, n); err != nil {
+					return fmt.Errorf("writing count row: %w", err)
+				}
+				continue
 			}
 
 			// Each subsystem result has a role_name array; expand into one row per role

@@ -202,11 +202,15 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "feature."+f)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "", "feature")
+	} else {
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "feature."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -247,6 +251,19 @@ func run(cmd *cobra.Command, args []string) error {
 		query.Le("start", regionEnd)
 		// feature.end >= regionStart  (feature ends at or after our start)
 		query.Ge("end", regionStart)
+
+		// --count: one region per input row, so ask the API for the number
+		// of features overlapping it rather than retrieving them all.
+		if dataOpts.Count {
+			n, err := client.Count(ctx, "feature", query)
+			if err != nil {
+				return fmt.Errorf("counting features for genome %s contig %s: %w", genomeID, contigID, err)
+			}
+			if err := cli.WriteCountRow(writer, row, n); err != nil {
+				return fmt.Errorf("writing count row: %w", err)
+			}
+			continue
+		}
 
 		// Execute query and emit results
 		results, err := client.Query(ctx, "feature", query)

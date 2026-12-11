@@ -169,13 +169,17 @@ func run(cmd *cobra.Command, args []string) error {
 
 	// Write output headers
 	var outputHeaders []string
-	if inputHeaders != nil {
-		outputHeaders = append(outputHeaders, inputHeaders...)
+	if dataOpts.Count {
+		outputHeaders = cli.CountHeaders(inputHeaders, "genome.genome_id", "protein_region")
 	} else {
-		outputHeaders = append(outputHeaders, "genome.genome_id")
-	}
-	for _, f := range fields {
-		outputHeaders = append(outputHeaders, "protein_region."+f)
+		if inputHeaders != nil {
+			outputHeaders = append(outputHeaders, inputHeaders...)
+		} else {
+			outputHeaders = append(outputHeaders, "genome.genome_id")
+		}
+		for _, f := range fields {
+			outputHeaders = append(outputHeaders, "protein_region."+f)
+		}
 	}
 	if err := writer.WriteHeaders(outputHeaders); err != nil {
 		return fmt.Errorf("writing headers: %w", err)
@@ -241,6 +245,19 @@ func run(cmd *cobra.Command, args []string) error {
 				query.Eq("genome_id", key)
 
 				inputRow := rowMap[key]
+
+				// --count: ask the API for the total rather than retrieving and
+				// counting the matches. One row crosses the wire per input key.
+				if dataOpts.Count {
+					n, err := client.Count(ctx, "protein_region", query)
+					if err != nil {
+						return fmt.Errorf("counting protein_region records for %s: %w", key, err)
+					}
+					if err := cli.WriteCountRow(writer, inputRow, n); err != nil {
+						return fmt.Errorf("writing count row: %w", err)
+					}
+					continue
+				}
 
 				// Choose pagination method based on --cursor flag
 				var queryErr error
