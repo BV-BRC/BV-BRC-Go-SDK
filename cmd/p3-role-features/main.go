@@ -216,17 +216,30 @@ func rolesOfFunction(function string) []string {
 
 // cleanValue escapes special characters in a role for the BV-BRC query API.
 // Mirrors P3Utils::clean_value in Perl (escapes Solr special chars).
+// multiSpace matches a run of whitespace, for the collapse step in cleanValue.
+var multiSpace = regexp.MustCompile(`\s+`)
+
+// cleanValue prepares a role for use as an RQL filter value. It is a port of
+// Perl P3Utils::clean_value, which is what p3-role-features.pl:87 applies.
+//
+// It previously backslash-escaped Solr metacharacters instead, which is the
+// wrong convention for this API on two counts. A role carrying an EC number
+// -- "Histidine ammonia-lyase (EC 4.3.1.3)" -- is rejected with HTTP 400
+// whether its parentheses are sent raw or percent-encoded, so they have to be
+// replaced rather than escaped; and a backslash inside a quoted value is a
+// literal, so the escaping defeated the match it was meant to protect.
+// Replacing the parens with spaces, as Perl does, returns rows.
 func cleanValue(val string) string {
-	// Characters that need escaping in Solr queries
-	special := `\+-&|!(){}[]^"~*?:/`
-	var sb strings.Builder
-	for _, c := range val {
-		if strings.ContainsRune(special, c) {
-			sb.WriteRune('\\')
-		}
-		sb.WriteRune(c)
-	}
-	return sb.String()
+	val = strings.NewReplacer("(", " ", ")", " ").Replace(val)
+	val = multiSpace.ReplaceAllString(val, " ")
+	val = strings.TrimSpace(val)
+	// Perl's s/'// has no /g: only the first apostrophe is dropped.
+	val = strings.Replace(val, "'", "", 1)
+	// Quoting is deliberately not done here. Perl's clean_value adds the
+	// quotes because its caller interpolates the result straight into the
+	// query; here query.Eq quotes every literal, so adding them would mean
+	// the role carried quote characters of its own.
+	return val
 }
 
 // readGenomeIDs reads genome IDs from the first column of a tab-delimited file,

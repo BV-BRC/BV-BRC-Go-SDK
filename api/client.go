@@ -175,7 +175,7 @@ func (c *Client) cursorPages(ctx context.Context, objectType string, q *Query,
 			idCol = "id" // fallback
 		}
 		q = q.Clone()
-		q.Eq(idCol, "*")
+		q.EqPattern(idCol, "*")
 	}
 
 	// Clone for cursor manipulation so the caller's query is left alone.
@@ -346,7 +346,7 @@ func (c *Client) Count(ctx context.Context, objectType string, q *Query) (int, e
 			idCol = "id"
 		}
 		q = q.Clone()
-		q.Eq(idCol, "*")
+		q.EqPattern(idCol, "*")
 	}
 
 	queryStr := q.Build()
