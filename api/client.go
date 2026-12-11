@@ -18,8 +18,19 @@ import (
 )
 
 const (
-	// DefaultBaseURL is the default BV-BRC API endpoint.
-	DefaultBaseURL = "https://www.bv-brc.org/api"
+	// DefaultBaseURL is the default BV-BRC data API endpoint.
+	//
+	// This is alpha rather than www. The RQL value-encoding defects that
+	// www still has -- D1/D2/D3 in RQL_VALUES.md -- are fixed on alpha, and
+	// they are not cosmetic: on www a value containing parentheses, an
+	// apostrophe, "&", "!" or "%" is rejected with HTTP 400, so for example
+	// no subsystem whose id carries parentheses can be queried at all, which
+	// is about 5.8% of the subsystemItem core. Measured 2026-12-11, alpha
+	// returns the correct rows for every one of those classes and www for
+	// none of them.
+	//
+	// Override per client with WithBaseURL, or per command with --api-url.
+	DefaultBaseURL = "https://alpha.bv-brc.org/api"
 	// DefaultChunkSize is the default number of records to fetch per request.
 	DefaultChunkSize = 25000
 	// DefaultMaxRetries is the default number of retry attempts for failed requests.
