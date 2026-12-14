@@ -384,6 +384,7 @@ All `p3-all-*`, `p3-get-*`, and `p3-find-*` commands accept standard data query 
 --cursor                 deprecated no-op (pagination is always cursor-based)
 --sort field             sort by field (prefix - for descending)
 --max-retries N          retry failed API requests
+--timeout DURATION       per-request timeout, e.g. 2m (default 30s)
 --verbose                print retry messages
 --user-agent UA          override HTTP User-Agent
 --api-url URL            override the data API endpoint
@@ -399,6 +400,42 @@ export P3_API_URL=https://alpha.bv-brc.org/api
 p3-all-genomes --eq genome_id,83332.12            # → alpha
 p3-all-genomes --api-url https://www.bv-brc.org/api --eq genome_id,83332.12   # → www
 ```
+
+## Resumable Bulk Dumps
+
+The whole-core dump commands — the ten `p3-all-*` plus `p3-find-serology-data`
+and `p3-find-surveillance-data` — can checkpoint their progress so an
+interrupted dump continues instead of starting over. A large dump runs for
+hours, and without this a dropped connection costs the whole run.
+
+```
+--resume                 checkpoint progress and continue an interrupted dump
+--state FILE             checkpoint file (default: <output>.state)
+```
+
+```bash
+# Start a dump. Progress goes to stderr.
+p3-all-genomes --eq genus,Streptomyces -o genomes.tsv --resume
+
+# Interrupted? Run exactly the same command again.
+p3-all-genomes --eq genus,Streptomyces -o genomes.tsv --resume
+```
+
+Notes:
+
+- **`--resume` requires `-o FILE`.** Resuming rolls the output back to the last
+  committed byte, which cannot be done to a pipe whose consumer has already
+  seen the rows.
+- **Re-running a finished dump does nothing** rather than downloading it again.
+  Delete the `.state` file to force a fresh run.
+- **The query must match.** The checkpoint records a signature covering the
+  endpoint, core, filters, sort, limit and output columns; resuming with a
+  changed query is refused rather than interleaving two result sets.
+- **`--limit N` means N rows in total**, not N rows per attempt.
+- **A resumed dump is not a point-in-time snapshot.** Solr's cursor guarantees
+  you never re-see a row you have passed, but records indexed between a failure
+  and the resume will appear if they sort after the current position. A
+  multi-hour dump is a union over index states, not a consistent read.
 
 ## Building from Source
 
