@@ -179,7 +179,7 @@ func AddDataFlags(cmd *cobra.Command, opts *DataOptions) {
 		"deprecated: pagination is always cursor-based")
 	_ = flags.MarkDeprecated("cursor", "pagination is always cursor-based; the flag does nothing")
 	flags.StringVar(&opts.APIURL, "api-url", "",
-		"override API URL (default: https://www.bv-brc.org/api)")
+		"override API URL (default: $P3_API_URL, else https://www.bv-brc.org/api)")
 	flags.IntVar(&opts.MaxRetries, "max-retries", 0,
 		"maximum retry attempts for failed requests (0 = use default)")
 	flags.BoolVarP(&opts.Verbose, "verbose", "v", false,

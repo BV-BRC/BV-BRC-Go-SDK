@@ -18,8 +18,13 @@ import (
 )
 
 const (
-	// DefaultBaseURL is the default BV-BRC API endpoint.
+	// DefaultBaseURL is the default BV-BRC API endpoint, used when
+	// APIURLEnv is unset.
 	DefaultBaseURL = "https://www.bv-brc.org/api"
+	// APIURLEnv names the environment variable that replaces DefaultBaseURL
+	// for every client built by NewClient. WithBaseURL (and so --api-url)
+	// still overrides it.
+	APIURLEnv = "P3_API_URL"
 	// DefaultChunkSize is the default number of records to fetch per request.
 	DefaultChunkSize = 25000
 	// DefaultMaxRetries is the default number of retry attempts for failed requests.
@@ -134,10 +139,21 @@ func WithUserAgent(ua string) ClientOption {
 	}
 }
 
+// defaultBaseURL is the base URL a client starts with: $P3_API_URL when set
+// (trailing slash trimmed, as WithBaseURL does), else DefaultBaseURL. It is
+// read per NewClient call rather than cached at init so a test, or a program
+// that sets the variable itself, sees the current value.
+func defaultBaseURL() string {
+	if u := strings.TrimSpace(os.Getenv(APIURLEnv)); u != "" {
+		return strings.TrimSuffix(u, "/")
+	}
+	return DefaultBaseURL
+}
+
 // NewClient creates a new BV-BRC API client with the given options.
 func NewClient(opts ...ClientOption) *Client {
 	c := &Client{
-		BaseURL:    DefaultBaseURL,
+		BaseURL:    defaultBaseURL(),
 		HTTPClient: &http.Client{Timeout: 30 * time.Second},
 		ChunkSize:  DefaultChunkSize,
 		MaxRetries: DefaultMaxRetries,
